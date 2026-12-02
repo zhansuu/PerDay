@@ -41,8 +41,10 @@ class FakeWebDavServer {
   int _batchPutAttempts = 0;
   bool omitContentLength = false;
   int failAfterBatchWrites = 0;
+  int? forceStatus;
   Duration responseDelay = Duration.zero;
   Future<void> Function(String path, List<int> body)? beforePut;
+  Future<void> Function(String path, List<int> body)? afterPut;
 
   String get url => 'http://127.0.0.1:${_server.port}/dav/';
   String get origin => 'http://127.0.0.1:${_server.port}';
@@ -113,6 +115,10 @@ class FakeWebDavServer {
     if (redirect != null) {
       request.response.headers.set(HttpHeaders.locationHeader, redirect);
       await _respond(request, 302);
+      return;
+    }
+    if (forceStatus != null) {
+      await _respond(request, forceStatus!);
       return;
     }
 
@@ -213,6 +219,7 @@ class FakeWebDavServer {
           return;
         }
         files[path] = List<int>.of(body);
+        await afterPut?.call(path, body);
         if (path.startsWith(changesPath) && failAfterBatchWrites > 0) {
           failAfterBatchWrites--;
           await _respond(request, 500);

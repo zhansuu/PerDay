@@ -48,7 +48,15 @@ class WebDavClient {
   late final Uri _changesUri;
   late final String _authorization;
   bool _closed = false;
-  bool _conditionalVerified = false;
+  bool? _supportsConditionalCreate;
+
+  static bool _sameBytes(List<int> left, List<int> right) {
+    if (left.length != right.length) return false;
+    for (var index = 0; index < left.length; index++) {
+      if (left[index] != right[index]) return false;
+    }
+    return true;
+  }
 
   static Uri _normalizeBase(SyncSettings settings) {
     try {
@@ -278,6 +286,8 @@ class WebDavClient {
           'directory_not_found',
           'WebDAV 目录不存在，请填写已有目录的完整 URL。',
         );
+      case 429:
+        throw const SyncException('rate_limited', 'WebDAV 请求过于频繁，请稍后重试。');
       case 507:
         throw const SyncException('storage_full', 'WebDAV 存储空间不足。');
       default:
@@ -376,16 +386,20 @@ class WebDavClient {
     await _assertCollection(directory);
   }
 
+  Future<void> verifyBaseDirectory() => _assertCollection(_baseUri);
+
   Future<void> ensureDirectories() async {
     await _assertCollection(_baseUri);
     await _ensureCollection(_assetUri);
     await _ensureCollection(_changesUri);
   }
 
-  /// A fresh random probe proves that If-None-Match is enforced. Only this
-  /// invocation's successfully created probe is eligible for cleanup.
-  Future<void> verifyConditionalCreate() async {
-    if (_conditionalVerified) return;
+  /// Probes basic read/write support and checks whether If-None-Match: * is
+  /// enforced. Servers like Jianguoyun or Alist that overwrite without 412 run
+  /// in compatibility mode rather than blocking connection.
+  Future<bool> probeWriteCapabilities() async {
+    final cached = _supportsConditionalCreate;
+    if (cached != null) return cached;
     final name = 'probe-${SyncCipher.randomId()}.json';
     if (!_probeName.hasMatch(name)) {
       throw const SyncException('invalid_probe', '无法验证 WebDAV 写入。');
@@ -408,6 +422,13 @@ class WebDavClient {
       );
       if (first.status < 200 || first.status >= 300) _statusError(first.status);
       created = true;
+      final firstCheck = await _request('GET', uri, maxBytes: 8192);
+      if (firstCheck.status != 200 || !_sameBytes(firstCheck.bytes, original)) {
+        throw const SyncException(
+          'probe_read_failed',
+          'WebDAV 写入校验失败，目录无法正常读写。',
+        );
+      }
       final second = await _request(
         'PUT',
         uri,
@@ -415,21 +436,23 @@ class WebDavClient {
         headers: {'If-None-Match': '*', 'Content-Type': 'application/json'},
         maxBytes: 8192,
       );
-      final check = await _request('GET', uri, maxBytes: 8192);
-      final unchanged =
-          check.status == 200 &&
-          check.bytes.length == original.length &&
-          List<bool>.generate(
-            original.length,
-            (index) => original[index] == check.bytes[index],
-          ).every((value) => value);
-      if (second.status != 412 || !unchanged) {
-        throw const SyncException(
-          'conditional_put_unsupported',
-          '此 WebDAV 服务未正确支持条件创建，无法安全初始化同步库。请使用支持 If-None-Match 的服务。',
-        );
+      final bool supportsConditional;
+      if (second.status == 412) {
+        final secondCheck = await _request('GET', uri, maxBytes: 8192);
+        supportsConditional =
+            secondCheck.status == 200 &&
+            _sameBytes(secondCheck.bytes, original);
+      } else if (second.status == 401 ||
+          second.status == 403 ||
+          second.status == 429 ||
+          second.status == 507 ||
+          (second.status >= 500 && second.status != 501)) {
+        _statusError(second.status);
+      } else {
+        supportsConditional = false;
       }
-      _conditionalVerified = true;
+      _supportsConditionalCreate = supportsConditional;
+      return supportsConditional;
     } finally {
       if (created) {
         try {
@@ -442,9 +465,9 @@ class WebDavClient {
     }
   }
 
-  Future<void> testConnection() async {
+  Future<bool> testConnection() async {
     await ensureDirectories();
-    await verifyConditionalCreate();
+    return probeWriteCapabilities();
   }
 
   Future<List<int>?> readVault() async {

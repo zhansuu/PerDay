@@ -12,6 +12,8 @@ import 'webdav_client.dart';
 
 export 'sync_exception.dart';
 
+enum SyncDirection { both, uploadOnly, downloadOnly }
+
 class SyncResult {
   const SyncResult({
     this.uploaded = 0,
@@ -60,6 +62,19 @@ class SyncEngine {
     }
   }
 
+  Future<String> _decodeVault(List<int> encrypted) async {
+    final vault = _jsonObject(
+      await _cipher.decrypt(encrypted, context: 'vault.json'),
+    );
+    if (vault['format'] != 'assetdesk-vault' ||
+        vault['version'] != 1 ||
+        vault['vaultId'] is! String ||
+        !_idPattern.hasMatch(vault['vaultId'] as String)) {
+      throw const SyncException('invalid_vault', '远端同步库标识无效，请恢复备份。');
+    }
+    return vault['vaultId'] as String;
+  }
+
   Future<String> _ensureVault() async {
     var encrypted = await _webdav.readVault();
     if (encrypted == null) {
@@ -75,12 +90,13 @@ class SyncEngine {
         }
       }
       if (encrypted == null) {
-        await _webdav.verifyConditionalCreate();
+        final supportsConditional = await _webdav.probeWriteCapabilities();
+        final candidateVaultId = SyncCipher.randomId();
         final candidate = utf8.encode(
           jsonEncode({
             'format': 'assetdesk-vault',
             'version': 1,
-            'vaultId': SyncCipher.randomId(),
+            'vaultId': candidateVaultId,
             'createdAt': DateTime.now().toUtc().toIso8601String(),
           }),
         );
@@ -95,18 +111,17 @@ class SyncEngine {
             '同步库初始化未完成，请重试。',
           );
         }
+        final remoteVaultId = await _decodeVault(encrypted);
+        if (!supportsConditional && remoteVaultId != candidateVaultId) {
+          throw const SyncException(
+            'vault_initialization_conflict',
+            '检测到另一台设备同时初始化同步库，已安全中止本次同步，请重试。',
+          );
+        }
+        return remoteVaultId;
       }
     }
-    final vault = _jsonObject(
-      await _cipher.decrypt(encrypted, context: 'vault.json'),
-    );
-    if (vault['format'] != 'assetdesk-vault' ||
-        vault['version'] != 1 ||
-        vault['vaultId'] is! String ||
-        !_idPattern.hasMatch(vault['vaultId'] as String)) {
-      throw const SyncException('invalid_vault', '远端同步库标识无效，请恢复备份。');
-    }
-    return vault['vaultId'] as String;
+    return _decodeVault(encrypted);
   }
 
   Future<_DecodedBatch> _decodeBatch(
@@ -269,76 +284,104 @@ class SyncEngine {
     return result;
   }
 
-  Future<SyncResult> synchronize() async {
+  Future<int> _pull(String vaultId) async {
+    // Validate every new batch before importing anything or uploading local
+    // changes. A wrong key or damaged batch therefore cannot mix new data in.
+    final incoming = await _pullAndValidate(vaultId);
+    var downloaded = 0;
+    for (final batch in incoming) {
+      await database.applyRemoteBatch(
+        _batchKey(vaultId, batch.path),
+        batch.changes,
+      );
+      downloaded += batch.changes.length;
+    }
+    return downloaded;
+  }
+
+  Future<int> _push(String vaultId) async {
+    var uploaded = 0;
+    final marker = '$vaultId/__snapshot_complete__';
+    final needsSnapshot = !await database.hasSeenBatch(marker);
+    // Capture outbox IDs first. Later user edits may enter the snapshot, but
+    // only these captured IDs can be acknowledged by this synchronization.
+    final capturedPending = await database.pendingChanges();
+    final capturedIds = capturedPending
+        .map((change) => change.changeId)
+        .toList();
+    final outgoing = needsSnapshot
+        ? await _snapshot(capturedPending)
+        : capturedPending;
+    final chunks = _chunks(outgoing);
+    for (final changes in chunks) {
+      final batchId = SyncCipher.randomId();
+      final path = 'changes/batch-$batchId.json';
+      final plaintext = utf8.encode(
+        jsonEncode({
+          'format': 'assetdesk-changes',
+          'version': 1,
+          'vaultId': vaultId,
+          'batchId': batchId,
+          'deviceId': database.deviceId,
+          'createdAt': DateTime.now().toUtc().toIso8601String(),
+          'changes': changes.map((change) => change.toJson()).toList(),
+        }),
+      );
+      final encrypted = await _cipher.encrypt(plaintext, context: path);
+      final created = await _webdav.createBatch(path, encrypted);
+      if (!created) {
+        // A unique path should never already exist. Retain the outbox rather
+        // than acknowledging a remote file whose contents we did not write.
+        throw const SyncException('batch_collision', '远端批次文件已存在，请重试生成新的批次。');
+      }
+      // The snapshot already exists locally. Mark the path without replaying
+      // its alternatives into the user's current conflict state.
+      await database.applyRemoteBatch(_batchKey(vaultId, path), const []);
+      if (!needsSnapshot) {
+        await database.markChangesUploaded(
+          changes.map((change) => change.changeId).toList(),
+        );
+      }
+      uploaded += changes.length;
+    }
+    if (needsSnapshot) {
+      // A partial snapshot must retain every captured outbox item for retry.
+      await database.markChangesUploaded(capturedIds);
+      await database.applyRemoteBatch(marker, const []);
+    }
+    return uploaded;
+  }
+
+  Future<SyncResult> synchronize({
+    SyncDirection direction = SyncDirection.both,
+  }) async {
     if (_closed) throw const SyncException('client_closed', '同步连接已经关闭。');
     if (_running) {
       throw const SyncException('sync_in_progress', '同步正在进行，请等待完成。');
     }
     _running = true;
     try {
-      await _webdav.ensureDirectories();
-      final vaultId = await _ensureVault();
-      // Validate every new batch before importing anything or uploading local
-      // changes. A wrong key or damaged batch therefore cannot mix new data in.
-      final incoming = await _pullAndValidate(vaultId);
-      var downloaded = 0;
-      for (final batch in incoming) {
-        await database.applyRemoteBatch(
-          _batchKey(vaultId, batch.path),
-          batch.changes,
-        );
-        downloaded += batch.changes.length;
-      }
-
-      var uploaded = 0;
-      final marker = '$vaultId/__snapshot_complete__';
-      final needsSnapshot = !await database.hasSeenBatch(marker);
-      // Capture outbox IDs first. Later user edits may enter the snapshot, but
-      // only these captured IDs can be acknowledged by this synchronization.
-      final capturedPending = await database.pendingChanges();
-      final capturedIds = capturedPending
-          .map((change) => change.changeId)
-          .toList();
-      final outgoing = needsSnapshot
-          ? await _snapshot(capturedPending)
-          : capturedPending;
-      final chunks = _chunks(outgoing);
-      for (final changes in chunks) {
-        final batchId = SyncCipher.randomId();
-        final path = 'changes/batch-$batchId.json';
-        final plaintext = utf8.encode(
-          jsonEncode({
-            'format': 'assetdesk-changes',
-            'version': 1,
-            'vaultId': vaultId,
-            'batchId': batchId,
-            'deviceId': database.deviceId,
-            'createdAt': DateTime.now().toUtc().toIso8601String(),
-            'changes': changes.map((change) => change.toJson()).toList(),
-          }),
-        );
-        final encrypted = await _cipher.encrypt(plaintext, context: path);
-        final created = await _webdav.createBatch(path, encrypted);
-        if (!created) {
-          // A unique path should never already exist. Retain the outbox rather
-          // than acknowledging a remote file whose contents we did not write.
-          throw const SyncException('batch_collision', '远端批次文件已存在，请重试生成新的批次。');
-        }
-        // The snapshot already exists locally. Mark the path without replaying
-        // its alternatives into the user's current conflict state.
-        await database.applyRemoteBatch(_batchKey(vaultId, path), const []);
-        if (!needsSnapshot) {
-          await database.markChangesUploaded(
-            changes.map((change) => change.changeId).toList(),
+      final String vaultId;
+      if (direction == SyncDirection.downloadOnly) {
+        await _webdav.verifyBaseDirectory();
+        final encryptedVault = await _webdav.readVault();
+        if (encryptedVault == null) {
+          throw const SyncException(
+            'remote_vault_not_found',
+            '云端尚未有同步数据，请先在已有数据的设备上执行「保存到云端」。',
           );
         }
-        uploaded += changes.length;
+        vaultId = await _decodeVault(encryptedVault);
+      } else {
+        await _webdav.ensureDirectories();
+        vaultId = await _ensureVault();
       }
-      if (needsSnapshot) {
-        // A partial snapshot must retain every captured outbox item for retry.
-        await database.markChangesUploaded(capturedIds);
-        await database.applyRemoteBatch(marker, const []);
-      }
+      final downloaded = direction == SyncDirection.uploadOnly
+          ? 0
+          : await _pull(vaultId);
+      final uploaded = direction == SyncDirection.downloadOnly
+          ? 0
+          : await _push(vaultId);
       return SyncResult(
         uploaded: uploaded,
         downloaded: downloaded,

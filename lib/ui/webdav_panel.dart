@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../app_controller.dart';
+import '../sync/sync_engine.dart';
 import '../sync/sync_settings.dart';
 import 'actions.dart';
 import 'widgets.dart';
@@ -246,6 +247,13 @@ class _WebDavPanelState extends State<WebDavPanel> {
                       icon: const Icon(Icons.wifi_tethering, size: 17),
                       label: const Text('测试连接'),
                     ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
                     OutlinedButton.icon(
                       onPressed: busy || controller.syncSettings == null
                           ? null
@@ -261,9 +269,44 @@ class _WebDavPanelState extends State<WebDavPanel> {
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
                           : const Icon(Icons.sync, size: 17),
-                      label: const Text('立即同步'),
+                      label: const Text('双向同步'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: busy || controller.syncSettings == null
+                          ? null
+                          : () => runUiAction(
+                              context,
+                              controller,
+                              () => controller.synchronize(
+                                direction: SyncDirection.uploadOnly,
+                              ),
+                            ),
+                      icon: const Icon(Icons.cloud_upload_outlined, size: 17),
+                      label: const Text('保存到云端'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: busy || controller.syncSettings == null
+                          ? null
+                          : () => runUiAction(
+                              context,
+                              controller,
+                              () => controller.synchronize(
+                                direction: SyncDirection.downloadOnly,
+                              ),
+                            ),
+                      icon: const Icon(Icons.cloud_download_outlined, size: 17),
+                      label: const Text('从云端读取'),
                     ),
                   ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '双向同步会合并双端变更；「保存到云端」仅上传本机更改；「从云端读取」仅拉取云端数据到本地。',
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.5,
+                    color: scheme.onSurfaceVariant,
+                  ),
                 ),
               ],
             ),

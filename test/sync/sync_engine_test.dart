@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:asset_desk/data/ledger_database.dart';
 import 'package:asset_desk/domain/models.dart';
+import 'package:asset_desk/sync/sync_crypto.dart';
 import 'package:asset_desk/sync/sync_engine.dart';
 import 'package:asset_desk/sync/sync_settings.dart';
 import 'fake_webdav_server.dart';
@@ -304,27 +305,87 @@ void main() {
 
   for (final lies in [false, true]) {
     test(
-      'unsupported conditional create ${lies ? 'lies about 412' : 'ignores header'} is refused safely',
+      'servers that ${lies ? 'lie about 412' : 'ignore If-None-Match'} sync cleanly in compatibility mode',
       () async {
         server.ignoreConditionalPut = !lies;
         server.lieAboutConditionalPut = lies;
+        final syncA = engine(a);
+        final syncB = engine(b);
         await a.put('asset', 'one', asset('one'));
-        await expectLater(
-          engine(a).synchronize(),
-          throwsA(errorCode('conditional_put_unsupported')),
-        );
-        expect(server.files.containsKey(FakeWebDavServer.vaultPath), isFalse);
-        expect(server.batchPaths, isEmpty);
-        expect(await a.pendingChanges(), hasLength(1));
+        expect((await syncA.synchronize()).uploaded, 1);
+        expect(server.files.containsKey(FakeWebDavServer.vaultPath), isTrue);
+        expect(server.batchPaths, hasLength(1));
+        expect(await a.pendingChanges(), isEmpty);
         expect(server.deletedPaths, hasLength(1));
         expect(
           server.deletedPaths.single,
           matches(r'^/dav/AssetDesk/probe-[0-9a-f]{32}\.json$'),
         );
-        expect(server.files, isEmpty);
+
+        await syncB.synchronize();
+        await b.put('asset', 'two', asset('two'));
+        expect((await syncB.synchronize()).uploaded, 1);
+        await syncA.synchronize();
+
+        expect((await a.records()).map((record) => record.id).toSet(), {
+          'one',
+          'two',
+        });
+        expect((await b.records()).map((record) => record.id).toSet(), {
+          'one',
+          'two',
+        });
+        expect(await a.conflicts(), isEmpty);
+        expect(await b.conflicts(), isEmpty);
       },
+      timeout: const Timeout(Duration(minutes: 2)),
     );
   }
+
+  test(
+    'concurrent first initialization in compatibility mode aborts overwritten writer and retries cleanly',
+    () async {
+      server.ignoreConditionalPut = true;
+      await a.put('asset', 'from-a', asset('from-a'));
+      await b.put('asset', 'from-b', asset('from-b'));
+      final competingVault = await SyncCipher(passphrase: passphrase).encrypt(
+        utf8.encode(
+          jsonEncode({
+            'format': 'assetdesk-vault',
+            'version': 1,
+            'vaultId': SyncCipher.randomId(),
+            'createdAt': DateTime.now().toUtc().toIso8601String(),
+          }),
+        ),
+        context: 'vault.json',
+      );
+      var overwritten = false;
+      server.afterPut = (path, _) async {
+        if (path == FakeWebDavServer.vaultPath && !overwritten) {
+          overwritten = true;
+          server.files[path] = competingVault;
+        }
+      };
+
+      final syncA = engine(a);
+      await expectLater(
+        syncA.synchronize(),
+        throwsA(errorCode('vault_initialization_conflict')),
+      );
+      expect(overwritten, isTrue);
+      expect(server.batchPaths, isEmpty);
+      expect(await a.pendingChanges(), hasLength(1));
+
+      expect((await syncA.synchronize()).uploaded, 1);
+      expect(server.batchPaths, hasLength(1));
+      await engine(b).synchronize();
+      expect((await b.records()).map((record) => record.id).toSet(), {
+        'from-a',
+        'from-b',
+      });
+    },
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
 
   test(
     'missing vault with existing change files is not silently reinitialized',
@@ -421,5 +482,68 @@ void main() {
         'during-upload',
       });
     },
+  );
+
+  test(
+    'downloadOnly refuses an empty remote without creating directories or vault',
+    () async {
+      await expectLater(
+        engine(b).synchronize(direction: SyncDirection.downloadOnly),
+        throwsA(errorCode('remote_vault_not_found')),
+      );
+      expect(server.files, isEmpty);
+      expect(server.directories, {'/dav/'});
+    },
+  );
+
+  test(
+    'uploadOnly and downloadOnly transfer changes strictly in one direction',
+    () async {
+      await a.put('asset', 'from-a', asset('from-a'));
+      await b.put('asset', 'from-b', asset('from-b'));
+
+      final upA = await engine(
+        a,
+      ).synchronize(direction: SyncDirection.uploadOnly);
+      expect(upA.uploaded, 1);
+      expect(upA.downloaded, 0);
+      expect(server.batchPaths, hasLength(1));
+
+      final upB = await engine(
+        b,
+      ).synchronize(direction: SyncDirection.uploadOnly);
+      expect(upB.uploaded, 1);
+      expect(upB.downloaded, 0);
+      expect(server.batchPaths, hasLength(2));
+      expect((await b.records()).map((record) => record.id), ['from-b']);
+
+      await a.put('asset', 'local-only', asset('local-only'));
+      final downA = await engine(
+        a,
+      ).synchronize(direction: SyncDirection.downloadOnly);
+      expect(downA.uploaded, 0);
+      expect(downA.downloaded, 1);
+      expect((await a.records()).map((record) => record.id).toSet(), {
+        'from-a',
+        'from-b',
+        'local-only',
+      });
+      expect(server.batchPaths, hasLength(2));
+      expect(
+        (await a.pendingChanges()).map((change) => change.record.id),
+        contains('local-only'),
+      );
+
+      final downB = await engine(
+        b,
+      ).synchronize(direction: SyncDirection.downloadOnly);
+      expect(downB.uploaded, 0);
+      expect(downB.downloaded, 1);
+      expect((await b.records()).map((record) => record.id).toSet(), {
+        'from-a',
+        'from-b',
+      });
+    },
+    timeout: const Timeout(Duration(minutes: 2)),
   );
 }

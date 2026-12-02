@@ -1,7 +1,7 @@
 name: asset_desk
 description: A local-first personal digital asset and recurring expense manager with encrypted WebDAV sync.
 publish_to: none
-version: 0.1.0+1
+version: 0.1.1+2
 
 environment:
   sdk: '>=3.12.0 <4.0.0'

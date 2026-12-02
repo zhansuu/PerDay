@@ -1,7 +1,7 @@
 abstract final class AppInfo {
   static const appName = 'PerDay';
   static const tagline = '极简、开源的个人数字资产与每日成本管理台';
-  static const version = '0.1.0';
+  static const version = '0.1.1';
   static const license = 'MIT License';
   static const languageAndFramework = 'Dart 3 + Flutter';
   static const storageTech = 'SQLite（本地优先，离线可用）';

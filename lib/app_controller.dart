@@ -206,20 +206,29 @@ class AppController extends ChangeNotifier {
   Future<void> testConnection(SyncSettings settings) async {
     if (isSyncing) return;
     isSyncing = true;
+    error = null;
+    statusMessage = null;
     _notify();
-    await _action(() async {
-      final client = WebDavClient(settings: settings);
-      try {
-        await client.testConnection();
-      } finally {
-        client.close();
-      }
-    }, success: 'WebDAV 连接成功，目录可以读写');
-    isSyncing = false;
-    _notify();
+    WebDavClient? client;
+    try {
+      client = WebDavClient(settings: settings);
+      final supportsConditional = await client.testConnection();
+      statusMessage = supportsConditional
+          ? 'WebDAV 连接成功，目录可以读写'
+          : 'WebDAV 连接成功（兼容模式：请先在单台设备完成首次同步，再连接其他设备）';
+    } catch (exception) {
+      error = _messageFor(exception);
+    } finally {
+      client?.close();
+      isSyncing = false;
+      _notify();
+    }
   }
 
-  Future<void> synchronize({bool quiet = false}) async {
+  Future<void> synchronize({
+    bool quiet = false,
+    SyncDirection direction = SyncDirection.both,
+  }) async {
     final settings = syncSettings;
     if (settings == null) {
       if (!quiet) {
@@ -229,7 +238,7 @@ class AppController extends ChangeNotifier {
       return;
     }
     if (isSyncing) {
-      _syncAgain = true;
+      if (quiet) _syncAgain = true;
       return;
     }
     isSyncing = true;
@@ -238,7 +247,7 @@ class AppController extends ChangeNotifier {
     _notify();
     final engine = SyncEngine(database: _db, settings: settings);
     try {
-      final result = await engine.synchronize();
+      final result = await engine.synchronize(direction: direction);
       await _reload();
       lastSyncAt = _clock();
       await _db.setSetting(
@@ -246,9 +255,20 @@ class AppController extends ChangeNotifier {
         lastSyncAt!.toUtc().toIso8601String(),
       );
       await _refreshReminders();
-      statusMessage =
+      statusMessage = switch (direction) {
+        SyncDirection.uploadOnly =>
+          result.uploaded == 0
+              ? '云端已是最新，本机暂无待上传更改'
+              : '已保存到云端：上传 ${result.uploaded} 条',
+        SyncDirection.downloadOnly =>
+          result.downloaded == 0
+              ? '已从云端检查，暂无新数据'
+              : '已从云端读取：下载 ${result.downloaded} 条'
+                    '${conflicts.isEmpty ? '' : '，${conflicts.length} 项需要处理冲突'}',
+        SyncDirection.both =>
           '同步完成：上传 ${result.uploaded} 条，下载 ${result.downloaded} 条'
-          '${conflicts.isEmpty ? '' : '，${conflicts.length} 项需要处理冲突'}';
+              '${conflicts.isEmpty ? '' : '，${conflicts.length} 项需要处理冲突'}',
+      };
     } catch (exception) {
       error = _messageFor(exception);
     } finally {

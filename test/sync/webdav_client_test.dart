@@ -66,7 +66,7 @@ void main() {
       server.defaultNamespace = true;
       server.collectionHrefOverride = './';
       final transport = client();
-      await transport.testConnection();
+      expect(await transport.testConnection(), isTrue);
       expect(server.files, isEmpty);
       expect(server.deletedPaths, hasLength(1));
       server.files['${FakeWebDavServer.changesPath}$filename'] = utf8.encode(
@@ -233,5 +233,32 @@ void main() {
       throwsA(code('unsafe_remote_path')),
     );
     expect(server.requests.length, before);
+  });
+
+  for (final lies in [false, true]) {
+    test(
+      'testConnection enters compatibility mode when server ${lies ? 'lies about 412' : 'ignores If-None-Match'}',
+      () async {
+        server.ignoreConditionalPut = !lies;
+        server.lieAboutConditionalPut = lies;
+        final transport = client();
+        expect(await transport.testConnection(), isFalse);
+        expect(server.files, isEmpty);
+        expect(server.deletedPaths, hasLength(1));
+        expect(
+          server.deletedPaths.single,
+          matches(r'^/dav/AssetDesk/probe-[0-9a-f]{32}\.json$'),
+        );
+      },
+    );
+  }
+
+  test('HTTP 429 maps to rate_limited error', () async {
+    server.forceStatus = 429;
+    final transport = client();
+    await expectLater(
+      transport.testConnection(),
+      throwsA(code('rate_limited')),
+    );
   });
 }
