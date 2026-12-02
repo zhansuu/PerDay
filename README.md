@@ -12,8 +12,9 @@
 [![Dart](https://img.shields.io/badge/Dart-%3E%3D3.12.0-0175C2?logo=dart&logoColor=white)](https://dart.dev)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10A37F.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Android%20%7C%20macOS%20%7C%20iOS%20%7C%20Linux%20%7C%20Web-0F766E)](#快速开始)
+[![Community: LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1C1C1E)](https://linux.do/)
 
-[问题反馈](https://github.com/zhansuu/PerDay/issues) · [安全说明](SECURITY.md) · [参与贡献](CONTRIBUTING.md)
+[问题反馈](https://github.com/zhansuu/PerDay/issues) · [安全说明](SECURITY.md) · [参与贡献](CONTRIBUTING.md) · [LINUX DO](https://linux.do/)
 
 </div>
 
@@ -105,3 +106,21 @@ test/                          # 领域模型、周期计算、SQLite、加密�
 - 若发现安全漏洞或同步加密问题，请勿在公开 Issue 中粘贴凭据、备份文件或同步口令，请参阅 [SECURITY.md](SECURITY.md)。
 - 欢迎通过 Issue 与 Pull Request 参与贡献，开发约定详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 - 本项目基于 [MIT License](LICENSE) 开源。
+
+---
+
+## 社区 / Community
+
+欢迎前往 [LINUX DO](https://linux.do/) 社区交流讨论、反馈建议与分享使用体验。
+
+---
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=zhansuu%2FPerDay&type=date">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=zhansuu/PerDay&type=date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=zhansuu/PerDay&type=date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=zhansuu/PerDay&type=date" />
+ </picture>
+</a>
